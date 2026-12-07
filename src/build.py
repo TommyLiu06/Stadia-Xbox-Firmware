@@ -22,7 +22,7 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-OUTPUT = HERE / "bruce_pvt_xbox.EXPERIMENTAL-INVALID-SIGNATURE.bin"
+OUTPUT = HERE / "bruce_pvt_xbox_audio.EXPERIMENTAL-INVALID-SIGNATURE.bin"
 
 # ----------------------------------------------------------------- image layout
 PRODUCTION_SHA256 = "466ddd2dbcd8d1a66e2826f25849a6e5e45d9bb7e696e3fe0d500af56a5507a3"
@@ -34,6 +34,10 @@ PAYLOAD_ADDRESS = 0x6013D5A8
 PAYLOAD_LIMIT = 0x840
 METADATA_OFFSET = 0xFF000          # IVT + CSF + signature, must stay untouched
 SERIES_MAP_ADDRESS = 0x6011E59E
+COMPOSITE_CONFIG_ADDRESS = 0x6013EE4A   # 元数据区前的零填充，见 make_composite_config.py
+COMPOSITE_CONFIG = HERE / "composite_config.bin"
+MS_OS_ADDRESS = 0x6013EF4A              # 复合配置之后，见 make_ms_os.py
+MS_OS = HERE / "ms_os.bin"
 RUMBLE_PROPERTY_OFFSET = 0xCB28C   # step 1: GATT Write-Without-Response bit
 
 ENTRY_TABLE = struct.Struct("<8I")
@@ -155,6 +159,22 @@ def build(base: bytes, payload: bytes, series_map: bytes) -> bytes:
     if hashlib.sha256(stock).hexdigest() != STOCK_HEADSET_SHA256:
         raise ValueError("Unexpected stock descriptor at the report-map address")
     write(SERIES_MAP_ADDRESS, series_map)
+
+    # 复合 USB 配置（Xbox + 原厂 UAC 音频）放在元数据区前的零填充里，不占 payload。
+    composite = COMPOSITE_CONFIG.read_bytes()
+    cfg_offset = COMPOSITE_CONFIG_ADDRESS - FLASH_BASE
+    if any(image[cfg_offset:cfg_offset + len(composite)]):
+        raise ValueError("Composite config region is not empty")
+    write(COMPOSITE_CONFIG_ADDRESS, composite)
+    print(f"composite config {len(composite)} B at {COMPOSITE_CONFIG_ADDRESS:#x}")
+
+    # Microsoft OS 1.0 描述符（握手字符串 + 兼容 ID 表 + 空属性表 + 设备描述符）
+    msos = MS_OS.read_bytes()
+    msos_offset = MS_OS_ADDRESS - FLASH_BASE
+    if any(image[msos_offset:msos_offset + len(msos)]):
+        raise ValueError("MS OS descriptor region is not empty")
+    write(MS_OS_ADDRESS, msos)
+    print(f"MS OS descriptors {len(msos)} B at {MS_OS_ADDRESS:#x}")
 
     # Redirect the entry points.
     write_word(0x6004C480, 0x600D0E17, usb_send)

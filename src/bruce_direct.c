@@ -5,6 +5,7 @@
 enum {
     USB_DEVICE_DESCRIPTOR = 0x0b,
     USB_CONFIGURATION_DESCRIPTOR = 0x0c,
+    USB_STRING_DESCRIPTOR = 0x0d,
     USB_HID_REPORT_DESCRIPTOR = 0x0f,
     USB_BOS_DESCRIPTOR = 0x11,
     USB_VENDOR_DESCRIPTOR = 0x13,
@@ -12,7 +13,7 @@ enum {
     USB_BUSY = 2,
     USB_INVALID_HANDLE = 3,
     USB_GAMEPAD_ENDPOINT = 3,
-    USB_CONFIG_SIZE = 49,
+    USB_CONFIG_SIZE = 288,
     USB_IN_INTERVAL = 41,
     USB_OUT_INTERVAL = 48,
     USB_SPEED_STATUS = 2,
@@ -85,21 +86,17 @@ static void (*const rumble_payload)(const uint8_t *, uint32_t) =
 static uint32_t (*const set_gatt_value)(void *, const ByteSpan *) =
     (uint32_t (*)(void *, const ByteSpan *))0x600df4c5;
 
-static const uint8_t usb_device[] = {
-    18, 1, 0x00, 0x02, 0xff, 0xff, 0xff, 64,
-    0x5e, 0x04, 0x8e, 0x02, 0x14, 0x01, 1, 2, 3, 1,
-};
+// 设备描述符放在镜像末尾的零填充区（由 make_ms_os.py 生成），省 payload 空间。
+static const uint8_t *const usb_device = (const uint8_t *)0x6013ef8e;
 
-static const uint8_t usb_configuration[] = {
-    9, 2, 49, 0, 1, 1, 0, 0x80, 250,
-    9, 4, 0, 0, 2, 0xff, 0x5d, 1, 0,
-    17, 0x21, 0, 1, 1, 0x25, 0x83, STADIA_XUSB_INPUT_SIZE,
-    0, 0, 0, 0, 0x13, 0x03, 8, 0, 0,
-    7, 5, 0x83, 3, 32, 0, 6,
-    7, 5, 0x03, 3, 32, 0, 6,
-};
+// 复合配置（Xbox 接口 + 原厂 UAC 音频）同样放在零填充区，见 make_composite_config.py。
+static const uint8_t *const usb_config_flash = (const uint8_t *)0x6013ee4a;
 
-_Static_assert(sizeof usb_configuration == 49, "XUSB descriptor length");
+// Microsoft OS 1.0 描述符：让 Windows 给手柄接口挂上 USB\MS_COMP_XUSB10，
+// 从而自动绑定系统自带的 xusb22 驱动（免驱），见 make_ms_os.py。
+static const uint8_t *const ms_os_string = (const uint8_t *)0x6013ef4a;  // 18 B
+static const uint8_t *const ms_os_compat = (const uint8_t *)0x6013ef5c;  // 40 B
+
 _Static_assert(sizeof series_report_map == 283, "Series report map length");
 
 static ReportBuffers *input_buffers(void)
@@ -110,7 +107,7 @@ static ReportBuffers *input_buffers(void)
     void *raw = allocate(sizeof *buffers + 31);
     if (!raw) return NULL;
     buffers = (ReportBuffers *)(((uintptr_t)raw + 31) & ~(uintptr_t)31);
-    copy_bytes(buffers->usb_config, usb_configuration, sizeof usb_configuration);
+    copy_bytes(buffers->usb_config, usb_config_flash, USB_CONFIG_SIZE);
     buffers->rate = 0;
     buffers->rate_chord = false;
     buffers->suppress_guide = false;
@@ -188,7 +185,7 @@ uint32_t bruce_direct_usb_event(void *handle, uint32_t event, void *param)
 {
     if (event == USB_DEVICE_DESCRIPTOR) {
         if (!param) return USB_INVALID_REQUEST;
-        *(ByteSpan *)param = (ByteSpan){usb_device, sizeof usb_device};
+        *(ByteSpan *)param = (ByteSpan){usb_device, 18};
         return 0;
     }
     if (event == USB_CONFIGURATION_DESCRIPTOR) {
@@ -201,10 +198,31 @@ uint32_t bruce_direct_usb_event(void *handle, uint32_t event, void *param)
         buffers->usb_config[USB_IN_INTERVAL] = speed == USB_HIGH_SPEED ? rate->high_speed_interval
                                                                      : rate->full_speed_interval;
         buffers->usb_config[USB_OUT_INTERVAL] = speed == USB_HIGH_SPEED ? 6 : 4;
-        *(ByteSpan *)param = (ByteSpan){buffers->usb_config, sizeof buffers->usb_config};
+        // 长度取自描述符自身的 wTotalLength，避免缓冲区容量与头部声明不一致
+        uint32_t length = (uint32_t)buffers->usb_config[2] | ((uint32_t)buffers->usb_config[3] << 8);
+        *(ByteSpan *)param = (ByteSpan){buffers->usb_config, length};
         return 0;
     }
-    if (event == USB_HID_REPORT_DESCRIPTOR || event == USB_BOS_DESCRIPTOR || event == USB_VENDOR_DESCRIPTOR) {
+    if (event == USB_STRING_DESCRIPTOR) {
+        // 字符串索引 0xEE：MS OS 1.0 握手字符串 "MSFT100" + 厂商码 2
+        if (((const uint8_t *)param)[0x0a] == 0xee) {
+            *(const void **)param = ms_os_string;
+            *(uint32_t *)((uint8_t *)param + 4) = 18;
+            return 0;
+        }
+        return usb_device_event(handle, event, param);
+    }
+    if (event == USB_VENDOR_DESCRIPTOR) {
+        // MS OS 1.0 特性描述符：wIndex 4 = 兼容 ID 表
+        const uint8_t *req = *(const uint8_t *const *)param;
+        if (req[1] == 2 && req[4] == 4) {
+            *(const void **)((uint8_t *)param + 4) = ms_os_compat;
+            *(uint32_t *)((uint8_t *)param + 8) = 40;
+            return 0;
+        }
+        return usb_device_event(handle, event, param);
+    }
+    if (event == USB_HID_REPORT_DESCRIPTOR || event == USB_BOS_DESCRIPTOR) {
         return USB_INVALID_REQUEST;
     }
     return usb_device_event(handle, event, param);
